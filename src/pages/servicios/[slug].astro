@@ -215,21 +215,24 @@ const isPaid = service.paymentType === "cart";
       }
     }
 
-    // I PDF (e altri documenti non-immagine) non vengono compressi: se troppo
-    // pesanti da soli possono far superare il limite di 4,5 MB di Vercel.
-    const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024; // 8 MB
+    // Vercel rifiuta le richieste oltre 4,5 MB in totale: 4 MB lascia margine ai campi di testo.
+    const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
+    const ALLOWED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/heic", "application/pdf"];
 
-    function findOversizedDocument(): string | null {
-      const fileInputs = form.querySelectorAll<HTMLInputElement>('input[type="file"]');
-      for (const input of fileInputs) {
-        const file = input.files?.[0];
-        if (!file || file.size === 0) continue;
-        if (file.type.startsWith("image/")) continue; // le foto vengono comunque compresse dopo
-        if (file.size > MAX_DOCUMENT_BYTES) {
-          return input.dataset.label || "archivo";
-        }
-      }
-      return null;
+    function findFileProblem(payload: FormData): string | null {
+      const labelOf = (name: string) =>
+        form.querySelector<HTMLInputElement>(`input[name="${name}"]`)?.dataset.label ?? name;
+      const files = [...payload.entries()].filter(
+        (entry): entry is [string, File] => entry[1] instanceof File && entry[1].size > 0
+      );
+
+      const wrongType = files.find(([, file]) => !ALLOWED_TYPES.includes(file.type));
+      if (wrongType) return `Formato no admitido en "${labelOf(wrongType[0])}": usa una foto o un PDF.`;
+
+      const total = files.reduce((sum, [, file]) => sum + file.size, 0);
+      if (total <= MAX_TOTAL_BYTES) return null;
+      const [heaviest] = files.sort((a, b) => b[1].size - a[1].size);
+      return `Los archivos pesan demasiado (máx. 4 MB en total). El más pesado es "${labelOf(heaviest[0])}": redúcelo o sube una foto en su lugar.`;
     }
 
     async function buildPayload(): Promise<FormData> {
@@ -245,22 +248,29 @@ const isPaid = service.paymentType === "cart";
       return fd;
     }
 
-    async function sendOrder(paid: boolean) {
-      button.textContent = "Preparando archivos…";
-      const payload = await buildPayload();
+    async function sendOrder(payload: FormData, paid: boolean) {
       button.textContent = "Enviando datos…";
-      const res = await fetch("/api/send-order", { method: "POST", body: payload });
-      const data = await res.json().catch(() => ({}));
+      const send = () => fetch("/api/send-order", { method: "POST", body: payload }).catch(() => null);
+      let res = await send();
+      if (paid && !res?.ok) res = await send();
+      const data = (await res?.json().catch(() => null)) ?? {};
 
       if (paid) {
-        // Il pagamento è già riuscito: in ogni caso porta il cliente alla
-        // pagina di ringraziamento (anche se l'invio dati avesse un intoppo).
+        if (!res?.ok) {
+          // Già addebitato: il pulsante resta disattivato per non far pagare due volte.
+          button.textContent = "Pago recibido";
+          setNote(
+            "Hemos recibido tu pago, pero no hemos podido enviar tus datos. No vuelvas a pagar: escríbenos a revoesp@revosrl.com adjuntando los documentos.",
+            "error"
+          );
+          return;
+        }
         const ref = data.reference ? `?ref=${encodeURIComponent(data.reference)}` : "";
         window.location.href = `/pedido-confirmado${ref}`;
         return;
       }
 
-      if (!res.ok) {
+      if (!res?.ok) {
         throw new Error(data.error || "No se pudo enviar la solicitud.");
       }
 
@@ -294,20 +304,21 @@ const isPaid = service.paymentType === "cart";
         return;
       }
 
-      const oversizedLabel = findOversizedDocument();
-      if (oversizedLabel) {
-        setNote(
-          `El archivo "${oversizedLabel}" pesa demasiado (máx. 8 MB). Comprímelo o envíalo por email a revoesp@revosrl.com.`,
-          "error"
-        );
-        return;
-      }
-
       note.textContent = "";
       note.classList.remove("is-error", "is-success");
       button.disabled = true;
 
       try {
+        // Prima del pagamento: un file non inviabile non deve mai costare un addebito.
+        button.textContent = "Preparando archivos…";
+        const payload = await buildPayload();
+        const fileProblem = findFileProblem(payload);
+        if (fileProblem) {
+          setNote(fileProblem, "error");
+          resetButton();
+          return;
+        }
+
         if (isPaid) {
           if (!stripe || !elements) throw new Error("El pago no está listo. Recarga la página.");
 
@@ -353,9 +364,9 @@ const isPaid = service.paymentType === "cart";
             items: [{ item_name: serviceTitle, item_id: slug, price: servicePrice }],
           });
 
-          await sendOrder(true);
+          await sendOrder(payload, true);
         } else {
-          await sendOrder(false);
+          await sendOrder(payload, false);
         }
       } catch (err) {
         setNote(err instanceof Error ? err.message : "Error al enviar la solicitud.", "error");
