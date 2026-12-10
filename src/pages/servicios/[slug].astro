@@ -109,12 +109,17 @@ const isPaid = service.paymentType === "cart";
 
         {isPaid && (
           <div class="payment-block">
+            <button class="edit-button" type="button" data-edit>← Modificar datos</button>
+            <p class="payment-summary" data-summary></p>
             <span class="payment-label">Pago con tarjeta</span>
             <div id="payment-element"></div>
           </div>
         )}
 
-        <button class="submit-button" type="submit">{service.ctaLabel}</button>
+        {/* Servizi a pagamento: schermata 1 "Proceder al pago" (salva i dati), schermata 2 paga. */}
+        <button class="submit-button" type="submit" data-pay-label={isPaid ? service.ctaLabel : undefined}>
+          {isPaid ? "Proceder al pago" : service.ctaLabel}
+        </button>
         <p class="form-note" data-note role="status" aria-live="polite"></p>
       </form>
     </section>
@@ -128,7 +133,10 @@ const isPaid = service.paymentType === "cart";
     const button = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
     const isPaid = form.dataset.paid === "true";
     const slug = (form.querySelector('input[name="slug"]') as HTMLInputElement).value;
-    const ctaLabel = button.textContent ?? "Enviar";
+    const ctaLabel = button.textContent?.trim() || "Enviar";
+    const payLabel = button.dataset.payLabel ?? ctaLabel;
+    const summary = form.querySelector<HTMLElement>("[data-summary]");
+    const editButton = form.querySelector<HTMLButtonElement>("[data-edit]");
     const servicePrice = Number(form.dataset.price ?? 0);
     const serviceTitle = form.dataset.title ?? slug;
 
@@ -150,10 +158,25 @@ const isPaid = service.paymentType === "cart";
       note.classList.add(kind === "error" ? "is-error" : "is-success");
     }
 
+    // Servizi a pagamento: true = schermata 2 (dati salvati, si vede il riquadro carta).
+    let payStep = false;
+
     function resetButton() {
       button.disabled = false;
-      button.textContent = ctaLabel;
+      button.textContent = payStep ? payLabel : ctaLabel;
     }
+
+    function showStep(pay: boolean) {
+      payStep = pay;
+      form.classList.toggle("is-paying", pay);
+      resetButton();
+      form.closest(".form-shell")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    editButton?.addEventListener("click", () => {
+      note.textContent = "";
+      showStep(false);
+    });
 
     // Per i servizi a pagamento: prepara il Payment Element al caricamento.
     if (isPaid) {
@@ -248,39 +271,19 @@ const isPaid = service.paymentType === "cart";
       return fd;
     }
 
-    async function sendOrder(payload: FormData, paid: boolean) {
-      button.textContent = "Enviando datos…";
-      const send = () => fetch("/api/send-order", { method: "POST", body: payload }).catch(() => null);
-      let res = await send();
-      if (paid && !res?.ok) res = await send();
+    // Riferimento REVO-XXXX restituito dal salvataggio (servizi a pagamento).
+    let savedReference = "";
+
+    async function sendOrder(url: string, payload: FormData): Promise<string> {
+      button.textContent = isPaid ? "Guardando datos…" : "Enviando datos…";
+      const res = await fetch(url, { method: "POST", body: payload }).catch(() => null);
       const data = (await res?.json().catch(() => null)) ?? {};
-
-      if (paid) {
-        if (!res?.ok) {
-          // Già addebitato: il pulsante resta disattivato per non far pagare due volte.
-          button.textContent = "Pago recibido";
-          setNote(
-            "Hemos recibido tu pago, pero no hemos podido enviar tus datos. No vuelvas a pagar: escríbenos a revoesp@revosrl.com adjuntando los documentos.",
-            "error"
-          );
-          return;
-        }
-        const ref = data.reference ? `?ref=${encodeURIComponent(data.reference)}` : "";
-        window.location.href = `/pedido-confirmado${ref}`;
-        return;
-      }
-
       if (!res?.ok) {
-        throw new Error(data.error || "No se pudo enviar la solicitud.");
+        // Il codice aiuta a capire il problema dagli screenshot dei clienti.
+        const code = res ? `código ${res.status}` : "sin conexión";
+        throw new Error(`${data.error || "No se pudieron enviar tus datos. Inténtalo de nuevo."} (${code})`);
       }
-
-      form.reset();
-      const refNote = data.reference
-        ? ` Tu número de referencia es ${data.reference} — indícalo si realizas el pago por transferencia bancaria.`
-        : "";
-      setNote(`¡Solicitud enviada! Te contactaremos lo antes posible.${refNote}`, "success");
-      button.textContent = ctaLabel;
-      button.disabled = false;
+      return data.reference ?? "";
     }
 
     // Aggiorna il prezzo mostrato in base al modello scelto (0 € finché nessuno è selezionato).
@@ -297,6 +300,11 @@ const isPaid = service.paymentType === "cart";
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+
+      if (isPaid && payStep) {
+        await pay();
+        return;
+      }
 
       // Validazione nativa: evidenzia il primo campo mancante/errato.
       if (!form.checkValidity()) {
@@ -320,59 +328,62 @@ const isPaid = service.paymentType === "cart";
         }
 
         if (isPaid) {
-          if (!stripe || !elements) throw new Error("El pago no está listo. Recarga la página.");
+          if (!stripe || !elements || !paymentIntentId) throw new Error("El pago no está listo. Recarga la página.");
 
-          button.textContent = "Procesando pago…";
-
-          // Associa email e nome del cliente al pagamento -> Stripe invia la
-          // ricevuta e il nome compare nella Dashboard Stripe.
-          const emailInput = form.querySelector('input[name="email"]') as HTMLInputElement | null;
-          const nameInput = form.querySelector('input[name="fullName"]') as HTMLInputElement | null;
-          if (paymentIntentId && emailInput?.value) {
-            await fetch("/api/attach-receipt-email", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                paymentIntentId,
-                email: emailInput.value,
-                name: nameInput?.value || undefined,
-              }),
-            }).catch(() => {}); // non bloccare il pagamento se fallisce
+          // Schermata 1: salva dati e file sul server, poi mostra il riquadro carta.
+          // Un nuovo salvataggio (dopo "Modificar datos") sostituisce il precedente.
+          payload.set("paymentIntentId", paymentIntentId);
+          savedReference = await sendOrder("/api/save-order", payload);
+          const get = (name: string) => String(payload.get(name) ?? "");
+          if (summary) {
+            summary.textContent = `Datos guardados para ${get("fullName")} (${get("email")}). Referencia: ${savedReference}. Ahora completa el pago.`;
           }
-
-          // Prima il pagamento; la mail parte SOLO se va a buon fine.
-          const { error, paymentIntent } = await stripe.confirmPayment({
-            elements,
-            redirect: "if_required",
-          });
-
-          if (error) {
-            setNote(error.message || "El pago no se pudo completar.", "error");
-            resetButton();
-            return;
-          }
-          if (paymentIntent?.status !== "succeeded") {
-            setNote("El pago no se completó. Inténtalo de nuevo.", "error");
-            resetButton();
-            return;
-          }
-
-          trackEvent("purchase", {
-            transaction_id: paymentIntentId,
-            currency: "EUR",
-            value: servicePrice,
-            items: [{ item_name: serviceTitle, item_id: slug, price: servicePrice }],
-          });
-
-          await sendOrder(payload, true);
+          showStep(true);
         } else {
-          await sendOrder(payload, false);
+          const reference = await sendOrder("/api/send-order", payload);
+          form.reset();
+          setNote(
+            `¡Solicitud enviada! Te contactaremos lo antes posible. Tu número de referencia es ${reference} — indícalo si realizas el pago por transferencia bancaria.`,
+            "success"
+          );
+          resetButton();
         }
       } catch (err) {
         setNote(err instanceof Error ? err.message : "Error al enviar la solicitud.", "error");
         resetButton();
       }
     });
+
+    // Schermata 2: pagamento. La mail a REVO la manda il server quando Stripe
+    // conferma l'incasso, quindi qui non si invia più nulla dopo il pagamento.
+    async function pay() {
+      if (!stripe || !elements) return;
+      note.textContent = "";
+      note.classList.remove("is-error", "is-success");
+      button.disabled = true;
+      if (editButton) editButton.disabled = true;
+      button.textContent = "Procesando pago…";
+
+      const { error, paymentIntent } = await stripe
+        .confirmPayment({ elements, redirect: "if_required" })
+        .catch(() => ({ error: { message: "Sin conexión. Comprueba tu conexión e inténtalo de nuevo." }, paymentIntent: undefined }));
+
+      if (editButton) editButton.disabled = false;
+      if (error || paymentIntent?.status !== "succeeded") {
+        setNote(error?.message || "El pago no se completó. Inténtalo de nuevo.", "error");
+        resetButton();
+        return;
+      }
+
+      trackEvent("purchase", {
+        transaction_id: paymentIntentId,
+        currency: "EUR",
+        value: servicePrice,
+        items: [{ item_name: serviceTitle, item_id: slug, price: servicePrice }],
+      });
+
+      window.location.href = `/pedido-confirmado?ref=${encodeURIComponent(savedReference)}`;
+    }
   </script>
 
   <Footer />
@@ -621,6 +632,40 @@ const isPaid = service.paymentType === "cart";
 
   .payment-label {
     font-weight: 800;
+  }
+
+  /* Due schermate: dati (default) e pagamento (.is-paying). */
+  .service-form .payment-block,
+  .service-form.is-paying > .field,
+  .service-form.is-paying > .bottom-note {
+    display: none;
+  }
+
+  .service-form.is-paying .payment-block {
+    display: grid;
+  }
+
+  .payment-summary {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.5;
+    color: #444;
+  }
+
+  .edit-button {
+    justify-self: start;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--color-orange);
+    font: inherit;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .edit-button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .form-note {

@@ -33,9 +33,8 @@ export const POST: APIRoute = async ({ request }) => {
       amount,
       currency: "eur",
       description: service.title,
-      // Solo carta (Apple Pay e Google Pay inclusi): la mail d'ordine parte dal
-      // browser subito dopo il pagamento, quindi metodi asincroni come MB WAY
-      // (approvazione nell'app del telefono) incassano senza far arrivare i dati.
+      // Solo carta (Apple Pay e Google Pay inclusi): l'esito è immediato, così il
+      // cliente sa subito se ha pagato. Metodi asincroni come MB WAY restano esclusi.
       payment_method_types: ["card"],
       metadata: { slug: service.slug },
     });
