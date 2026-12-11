@@ -146,10 +146,31 @@ const isPaid = service.paymentType === "cart";
 
     // Eventi GA4 (funnel begin_checkout -> purchase). Rispetta il consenso
     // cookie: se l'utente non ha accettato le analitiche, non registra nulla.
-    function trackEvent(name: string, params: Record<string, unknown> = {}) {
-      if (localStorage.getItem("revo-cookie-consent") !== "granted") return;
+    // gtag.js legge dalla coda solo oggetti `arguments` (come fa la funzione
+    // gtag ufficiale in CookieConsent.astro): un array normale viene ignorato.
+    function gtag(..._args: unknown[]) {
       (window as any).dataLayer = (window as any).dataLayer || [];
-      (window as any).dataLayer.push(["event", name, params]);
+      (window as any).dataLayer.push(arguments);
+    }
+
+    // onSent: chiamata quando GA ha ricevuto l'evento (o dopo 1 s, o subito senza consenso).
+    function trackEvent(name: string, params: Record<string, unknown> = {}, onSent?: () => void) {
+      if (localStorage.getItem("revo-cookie-consent") !== "granted") {
+        onSent?.();
+        return;
+      }
+      if (!onSent) {
+        gtag("event", name, params);
+        return;
+      }
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        onSent();
+      };
+      setTimeout(finish, 1000);
+      gtag("event", name, { ...params, event_callback: finish });
     }
 
     function setNote(text: string, kind: "error" | "success") {
@@ -375,14 +396,19 @@ const isPaid = service.paymentType === "cart";
         return;
       }
 
-      trackEvent("purchase", {
-        transaction_id: paymentIntentId,
-        currency: "EUR",
-        value: servicePrice,
-        items: [{ item_name: serviceTitle, item_id: slug, price: servicePrice }],
-      });
-
-      window.location.href = `/pedido-confirmado?ref=${encodeURIComponent(savedReference)}`;
+      // Si cambia pagina solo dopo l'invio a GA (max 1 s), così "purchase" non si perde.
+      trackEvent(
+        "purchase",
+        {
+          transaction_id: paymentIntentId,
+          currency: "EUR",
+          value: servicePrice,
+          items: [{ item_name: serviceTitle, item_id: slug, price: servicePrice }],
+        },
+        () => {
+          window.location.href = `/pedido-confirmado?ref=${encodeURIComponent(savedReference)}`;
+        }
+      );
     }
   </script>
 
