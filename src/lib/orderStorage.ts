@@ -27,10 +27,20 @@ export type StoredOrder = {
 
 const folder = (paymentIntentId: string) => `ordini/${paymentIntentId}/`;
 
-function token() {
-  const value = import.meta.env.BLOB_READ_WRITE_TOKEN;
-  if (!value) throw new Error("BLOB_READ_WRITE_TOKEN mancante");
-  return value;
+// Credenziali dell'archivio.
+// - In locale: la chiave BLOB_READ_WRITE_TOKEN del file .env.
+// - Su Vercel: l'archivio collegato al progetto crea solo l'ID dell'archivio
+//   (BLOB_READ_WRITE_TOKEN_STORE_ID, per il prefisso scelto al collegamento) e
+//   nessuna chiave fissa: con lo storeId la libreria si autentica da sola via
+//   OIDC, con il token che Vercel fornisce a ogni richiesta.
+// Letti a runtime (process.env) oltre che al build (import.meta.env).
+function auth(): { token: string } | { storeId: string } {
+  const env = (name: string) => import.meta.env?.[name] || process.env[name] || "";
+  const token = env("BLOB_READ_WRITE_TOKEN");
+  if (token) return { token };
+  const storeId = env("BLOB_READ_WRITE_TOKEN_STORE_ID") || env("BLOB_STORE_ID");
+  if (storeId) return { storeId };
+  throw new Error("Archivio Blob non configurato: manca BLOB_READ_WRITE_TOKEN o lo store id");
 }
 
 export async function saveOrder(
@@ -41,7 +51,7 @@ export async function saveOrder(
   // Un nuovo salvataggio (il cliente ha corretto i dati) sostituisce il precedente.
   await deleteOrder(paymentIntentId);
 
-  const common = { access: "private" as const, token: token(), ttlDays: TTL_DAYS, addRandomSuffix: false, allowOverwrite: true };
+  const common = { access: "private" as const, ...auth(), ttlDays: TTL_DAYS, addRandomSuffix: false, allowOverwrite: true };
   const stored = await Promise.all(
     files.map(async ({ field, file }) => {
       const pathname = `${folder(paymentIntentId)}${field}`;
@@ -77,12 +87,12 @@ export async function loadOrder(
 }
 
 export async function deleteOrder(paymentIntentId: string) {
-  const { blobs } = await list({ prefix: folder(paymentIntentId), token: token() });
-  if (blobs.length) await del(blobs.map((b) => b.url), { token: token() });
+  const { blobs } = await list({ prefix: folder(paymentIntentId), ...auth() });
+  if (blobs.length) await del(blobs.map((b) => b.url), { ...auth() });
 }
 
 async function read(pathname: string): Promise<Buffer | null> {
-  const res = await get(pathname, { access: "private", token: token(), useCache: false });
+  const res = await get(pathname, { access: "private", ...auth(), useCache: false });
   if (!res || res.statusCode !== 200) return null;
   return Buffer.from(await new Response(res.stream).arrayBuffer());
 }
